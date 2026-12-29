@@ -379,6 +379,26 @@ fn a_sticky_hover_stays_until_a_press_outside_it(cx: &mut TestAppContext) {
     assert_eq!(shown(&workbench, cx), None, "a press outside hides it");
 }
 
+/// hoverWidget.ts: "Hide when the window loses focus", a hover that waits for its delay too.
+#[gpui::test]
+fn a_hover_goes_when_its_window_loses_the_focus(cx: &mut TestAppContext) {
+    let (workbench, cx) = open_workbench("hover-window-blur", cx);
+    let width = cx.update(|window, _| window.viewport_size().width);
+    let panel = point(title_bar_end(width) - px(49.), px(18.5));
+    workbench.update_in(cx, |workbench, window, cx| workbench.watch_window_focus(window, cx));
+    for delay in [100, 1500] {
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_mouse_move(point(width / 2., px(300.)), None, Modifiers::none());
+        wait(cx, 1500);
+        cx.simulate_mouse_move(panel, None, Modifiers::none());
+        wait(cx, delay);
+        assert_eq!(shown(&workbench, cx).is_some(), delay == 1500);
+        cx.deactivate_window();
+        wait(cx, 1500);
+        assert_eq!(shown(&workbench, cx), None, "{delay} ms after the pointer came");
+    }
+}
+
 /// Chromium's fake mouse move: a target uncovered by a closing context menu gets its hover with the pointer still.
 #[gpui::test]
 fn a_target_under_a_closing_context_menu_gets_its_hover(cx: &mut TestAppContext) {

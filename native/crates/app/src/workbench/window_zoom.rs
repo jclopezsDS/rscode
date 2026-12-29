@@ -37,6 +37,8 @@ const ACTION_RADIUS: f32 = 4.;
 
 /// titlebarPart.ts `preventZoom` (titlebarpart.css `.counter-zoom`): zoomed out, the title bar stays as large as the
 /// window's own buttons. A title bar length times this is that length in the window's zoomed pixels.
+/// shortcut: the title bar's actions that other parts draw too (editor actions, the docked debug toolbar, the update entry,
+/// an extension's buttons) do not take it and shrink with the window.
 pub(super) fn title_bar_counter_zoom(window: &Window) -> f32 {
     (1. / window.zoom_factor()).max(1.)
 }
@@ -220,11 +222,13 @@ impl Workbench {
             };
             width += 2. * ACTION_PADDING + icon.map_or_else(|| text_width(&label, false, window) * ACTION_FONT_SIZE / FONT_SIZE, |_| FONT_SIZE);
             let id = command.unwrap_or("level");
+            let has_focus = focused == Some(index);
             div()
                 .id(id)
                 .debug_selector(|| format!("zoom-tooltip-{id}"))
                 .role(if command.is_some() { gpui::Role::Button } else { gpui::Role::Label })
                 .aria_label(title.clone())
+                .when(has_focus, |item| item.aria_active_descendant())
                 .relative()
                 .when(index == TOOLTIP_BARS[1].start, |item| item.ml(px(TOOLTIP_RIGHT_MARGIN)))
                 .p(px(ACTION_PADDING))
@@ -235,7 +239,7 @@ impl Workbench {
                     None => item.child(label),
                 })
                 // hover.css `a:focus`.
-                .when_some(border.filter(|_| focused == Some(index)), |item, border| item.child(div().absolute().inset_0().rounded(px(ACTION_RADIUS)).border_1().border_color(border)))
+                .when_some(border.filter(|_| has_focus), |item, border| item.child(div().absolute().inset_0().rounded(px(ACTION_RADIUS)).border_1().border_color(border)))
                 .when(command.is_some(), |item| {
                     item.cursor_pointer()
                         .hover(move |item| item.bg(hover))
@@ -384,6 +388,17 @@ mod tests {
         assert_eq!(sizes("workbench.action.zoomIn"), [50.5, 34.5, 31.5]);
     }
 
+    /// modalEditorPart.ts takes the title bar's height, which `preventZoom` keeps on the screen, off the window's.
+    #[gpui::test]
+    fn a_maximized_modal_editor_starts_below_a_zoomed_out_title_bar(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench_with("modal", "{}", None, cx);
+        for command in ["workbench.action.zoomOut", "workbench.action.zoomOut", "workbench.action.openGlobalKeybindings", "workbench.action.toggleModalEditorMaximized"] {
+            run(&workbench, command, cx);
+        }
+        let (title_bar, modal) = (drawn("titlebar", cx).unwrap(), drawn("modal-editor", cx).expect("the keyboard shortcuts open in a modal editor"));
+        assert!(modal.top() > title_bar.bottom() - gpui::px(1.), "{modal:?} is under {title_bar:?}");
+    }
+
     const ENTRY: &str = "status-bar-entry-status.windowZoom";
     const TOOLTIP: &str = "workbench-hover";
 
@@ -523,17 +538,98 @@ mod tests {
         assert_eq!((zoom(cx, &workbench).0, drawn(TOOLTIP, cx)), (0., None), "the second bar starts with Reset");
     }
 
-    /// window.ts `onDidChangeConfiguredWindowZoomLevel` disposes the entry, whose hover gives the focus back.
+    /// Whether the tooltip has the keyboard focus, and whether the status bar has it, where a click on the entry puts it first.
+    fn focused(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) -> (bool, bool) {
+        workbench.update_in(cx, |workbench, window, _| (workbench.workbench_hover_focus.is_focused(window), workbench.status_bar_focus.is_focused(window)))
+    }
+
+    /// hoverService.ts `_createHover`'s `onDispose`: whatever closes the tooltip, the focus it had goes back to where it was.
     #[gpui::test]
-    fn a_change_of_the_setting_closes_the_zoom_tooltip_and_returns_the_focus(cx: &mut TestAppContext) {
-        let (workbench, cx) = workbench_with("tooltip-setting", "{}", None, cx);
+    fn the_zoom_tooltip_gives_its_focus_back_when_something_else_closes_it(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench_with("tooltip-focus", "{}", None, cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.watch_window_focus(window, cx);
+            window.activate_window();
+        });
+        run(&workbench, "workbench.action.zoomIn", cx);
+        type Close = fn(&gpui::Entity<Workbench>, &mut VisualTestContext);
+        let closings: [(&str, Close); 4] = [
+            // hoverWidget.ts: "Hide when the window loses focus".
+            ("another app took the focus", |_, cx| cx.deactivate_window()),
+            ("a press on an empty editor", |_, cx| {
+                let empty_editor = cx.update(|window, _| window.viewport_size().center() * window.zoom_factor());
+                cx.simulate_mouse_down(empty_editor, gpui::MouseButton::Left, gpui::Modifiers::none());
+            }),
+            ("a press on a button with a hover of its own", |_, cx| click("workbench.action.navigateBack", cx)),
+            // window.ts `onDidChangeConfiguredWindowZoomLevel` disposes the entry too, so this one is last.
+            ("the setting changed", |workbench, cx| workbench.update(cx, |workbench, cx| workbench.apply_configured_zoom(cx))),
+        ];
+        for (closing, close) in closings {
+            click(ENTRY, cx);
+            assert_eq!(focused(&workbench, cx), (true, false), "{closing}");
+            close(&workbench, cx);
+            assert_eq!(drawn(TOOLTIP, cx), None, "{closing}");
+            assert_eq!(focused(&workbench, cx), (false, true), "{closing}");
+        }
+        assert_eq!(drawn(ENTRY, cx), None);
+    }
+
+    /// quickInputController.ts `hide`: closing the command palette puts the focus back into the tooltip, or into the editor when
+    /// the tooltip closed meanwhile.
+    #[gpui::test]
+    fn the_command_palette_gives_the_focus_back_to_an_open_zoom_tooltip(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench_with("tooltip-palette", "{}", None, cx);
         run(&workbench, "workbench.action.zoomIn", cx);
         click(ENTRY, cx);
-        let focused = |cx: &mut VisualTestContext| workbench.update_in(cx, |workbench, window, _| (workbench.workbench_hover_focus.is_focused(window), workbench.status_bar_focus.is_focused(window)));
-        assert_eq!(focused(cx), (true, false));
-        workbench.update(cx, |workbench, cx| workbench.apply_configured_zoom(cx));
-        assert_eq!((drawn(ENTRY, cx), drawn(TOOLTIP, cx)), (None, None));
-        assert_eq!(focused(cx), (false, true), "back where the click had put it");
+        run(&workbench, "workbench.action.showCommands", cx);
+        assert_eq!(focused(&workbench, cx), (false, false));
+        run(&workbench, "workbench.action.closeQuickOpen", cx);
+        assert_eq!(focused(&workbench, cx), (true, false));
+        assert!(drawn(TOOLTIP, cx).is_some());
+
+        run(&workbench, "workbench.action.showCommands", cx);
+        let row = drawn("quick-input-label", cx).unwrap().center() * cx.update(|window, _| window.zoom_factor());
+        cx.simulate_mouse_down(row, gpui::MouseButton::Left, gpui::Modifiers::none());
+        assert_eq!(drawn(TOOLTIP, cx), None, "a press in the palette is outside the tooltip");
+        run(&workbench, "workbench.action.closeQuickOpen", cx);
+        assert!(workbench.update_in(cx, |workbench, window, _| workbench.editor_focus.is_focused(window)));
+    }
+
+    /// `onDispose` gives back only a focus the tooltip still has.
+    #[gpui::test]
+    fn the_zoom_tooltip_leaves_a_focus_that_moved_on_where_it_is(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench_with("tooltip-focus-elsewhere", "{}", None, cx);
+        run(&workbench, "workbench.action.zoomIn", cx);
+        click(ENTRY, cx);
+        workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.editor_focus, cx));
+        run(&workbench, "workbench.action.zoomReset", cx);
+        assert_eq!(drawn(TOOLTIP, cx), None);
+        assert!(workbench.update_in(cx, |workbench, window, _| workbench.editor_focus.is_focused(window)));
+    }
+
+    /// base/browser/ui/hover/hoverWidget.ts gives the tooltip its role; in the DOM the action with the focus is what a screen
+    /// reader reads.
+    #[gpui::test]
+    fn a_screen_reader_follows_the_focus_through_the_zoom_tooltip(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench_with("tooltip-screen-reader", "{}", None, cx);
+        cx.simulate_accessibility_activation();
+        run(&workbench, "workbench.action.zoomIn", cx);
+        click(ENTRY, cx);
+        let mut read = |keys: &str| {
+            cx.simulate_keystrokes(keys);
+            cx.update(|window, cx| drop(window.draw(cx)));
+            let tree: serde_json::Value = serde_json::from_str(&cx.update(|window, _| window.debug_a11y_tree_json()).unwrap()).unwrap();
+            let focus = ["active_descendant_focus", "gpui_focus"].iter().find_map(|focus| tree[focus].as_str());
+            let aria = &tree["nodes"][focus.expect("the focus is on a node")]["aria"];
+            format!("{} {}", aria["role"].as_str().unwrap(), aria["label"].as_str().unwrap())
+        };
+        assert_eq!(read(""), "Tooltip Zoom Level: 1 (120%)");
+        assert_eq!(read("tab"), "Button Zoom Out");
+        assert_eq!(read("right"), "Label Zoom Level: 1 (120%)");
+        assert_eq!(read("right"), "Button Zoom In");
+        assert_eq!(read("enter"), "Button Zoom In");
+        assert_eq!(read("tab"), "Button Reset");
+        assert_eq!(read("shift-tab shift-tab"), "Tooltip Zoom Level: 2 (144%)");
     }
 
     /// The tooltip a resting pointer opened stays while the pointer goes on to its actions.
@@ -572,8 +668,8 @@ mod tests {
 
     #[gpui::test]
     fn the_default_shortcuts_zoom_the_window(cx: &mut TestAppContext) {
-        let (workbench, cx) = workbench(cx);
-        let no_user_keybindings = std::env::temp_dir().join("rscode-window-zoom-no-keybindings.json");
+        let (workbench, cx) = workbench_with("shortcuts", "{}", None, cx);
+        let no_user_keybindings = std::env::temp_dir().join(format!("rscode-window-zoom-shortcuts-{}/User/keybindings.json", std::process::id()));
         workbench.update(cx, |workbench, _| workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), no_user_keybindings));
         cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-="));
         assert_eq!(zoom(cx, &workbench).0, 1.);

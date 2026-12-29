@@ -350,6 +350,11 @@ impl Hovers {
         self.shown.as_ref().is_some_and(|shown| shown.target.options.sticky || !shown.target.options.hide_on_key_down)
     }
 
+    /// The window with the hover closed, and the hover with it.
+    pub(super) fn window_closed(&mut self) {
+        *self = Hovers { shown_count: self.shown_count, last: self.last.take(), painted: self.painted.clone(), ..Hovers::default() };
+    }
+
     /// Called as a view renders: the frame about to paint records the targets of the views `redrawn` takes again; a
     /// cached part view that is not drawn again keeps its own.
     pub fn forget_painted_targets(&self, redrawn: impl Fn(EntityId) -> bool) {
@@ -411,7 +416,7 @@ impl Workbench {
                         return;
                     }
                     let Some(workbench) = super::auxiliary_windows::window_workbench(window, cx) else { return };
-                    workbench.update(cx, |workbench, cx| workbench.dismiss_hover(cx));
+                    workbench.update(cx, |workbench, cx| workbench.dispose_hover(window, cx));
                 });
             },
         )
@@ -567,7 +572,7 @@ impl Workbench {
         if has_entry {
             shown.target.bounds.origin += point(grown.width, grown.height);
         } else {
-            self.hide_hover_on_key_down(window, cx);
+            self.dispose_hover(window, cx);
         }
     }
 
@@ -725,16 +730,27 @@ impl Workbench {
         false
     }
 
-    /// hoverService.ts `_keyDown` with hideOnKeyDown and the hover's `onDispose`: the hover hides, and the focus goes
-    /// back to `lastFocusedElementBeforeOpen`, or to nothing when the hover had it.
+    /// hoverService.ts `_keyDown` with hideOnKeyDown: the hover hides, and the focus goes back to
+    /// `lastFocusedElementBeforeOpen` even when the hover did not have it.
     pub(super) fn hide_hover_on_key_down(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let return_focus = self.hovers.shown.as_ref().and_then(|shown| shown.return_focus.clone());
-        let focused = self.workbench_hover_focus.is_focused(window);
+        self.dispose_hover(window, cx);
+        if let Some(element) = return_focus {
+            window.focus(&element, cx);
+        }
+    }
+
+    /// hoverService.ts `_createHover`'s `onDispose`: the hover hides, and a focus it has goes back to
+    /// `lastFocusedElementBeforeOpen`, or to nothing.
+    pub(super) fn dispose_hover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let return_focus = self.hovers.shown.as_ref().and_then(|shown| shown.return_focus.clone());
         self.dismiss_hover(cx);
+        if !self.workbench_hover_focus.is_focused(window) {
+            return;
+        }
         match return_focus {
             Some(element) => window.focus(&element, cx),
-            None if focused => window.blur(cx),
-            None => {}
+            None => window.blur(cx),
         }
     }
 
@@ -854,14 +870,17 @@ impl Workbench {
             .id("workbench-hover")
             .debug_selector(|| "workbench-hover".into())
             .track_focus(&self.workbench_hover_focus)
+            // base/browser/ui/hover/hoverWidget.ts: the role `tooltip`, which its contents name.
+            .when(window.is_a11y_active(), |panel| panel.role(gpui::Role::Tooltip).aria_label(self.last_hover_text(window).unwrap_or_default()))
             .absolute()
             .left(px(origin.x))
             .top(px(origin.y))
             .when(measuring, |panel| panel.invisible())
             .when(!measuring, |panel| panel.w(px(size.width)))
             .when(!update && !measuring, |panel| panel.h(px(size.height)))
-            // The wheel over a scrolling hover moves its contents, not what is under it.
-            .when(scrolls, |panel| panel.occlude())
+            // The wheel over a scrolling hover moves its contents, not what is under it. A press on a hover's rows stays in
+            // the hover too (hoverWidget.ts's `onmousedown`).
+            .when(scrolls || interactive_rows, |panel| panel.occlude())
             .px(px(padding_x))
             .py(px(PADDING_Y))
             .border_1()
@@ -921,7 +940,7 @@ impl Workbench {
             ))
             // hideOnHover is off for markdown with a link: the pointer may move onto the hover to click it. A locked
             // hover tracks the pointer too (`_lockMouseTracker`), to hide once Alt is up and the pointer leaves.
-            .when(hover.target.options.sticky, |panel| panel.on_mouse_down_out(cx.listener(|workbench, _, _, cx| workbench.dismiss_hover(cx))))
+            .when(hover.target.options.sticky, |panel| panel.on_mouse_down_out(cx.listener(|workbench, _, window, cx| workbench.dispose_hover(window, cx))))
             .on_hover(cx.listener(move |workbench, hovered: &bool, _, cx| {
                 workbench.hovers.mouse_in_hover = *hovered;
                 match hovered {

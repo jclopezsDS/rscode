@@ -318,25 +318,45 @@ fn an_editor_window_has_its_own_zoom_level(cx: &mut TestAppContext) {
 fn each_windows_status_bar_has_its_own_zoom_entry(cx: &mut TestAppContext) {
     const ENTRY: &str = "status-bar-entry-status.windowZoom";
     let (_dir, workbench, cx) = workbench_with("zoom-entry", &["a.txt", "b.txt"], cx);
+    workbench.update_in(cx, |workbench, window, cx| workbench.watch_window_focus(window, cx));
     run(&workbench, "workbench.action.moveEditorToNewWindow", cx);
     let handle = editor_window(&workbench, cx);
     let mut window_cx = VisualTestContext::from_window(handle, cx);
+    window_cx.update(|window, _| window.activate_window());
+    window_cx.run_until_parked();
     assert_eq!((cx.debug_bounds(ENTRY), window_cx.debug_bounds(ENTRY)), (None, None));
 
     run_in(handle, &workbench, "workbench.action.zoomOut", cx);
     assert!(cx.debug_bounds(ENTRY).is_none(), "the main window is at the setting's level");
-    for selector in [ENTRY, "zoom-tooltip-workbench.action.zoomOut"] {
-        let center = window_cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not drawn in the editor window")).center();
-        let factor = window_cx.update(|window, _| window.zoom_factor());
-        window_cx.simulate_click(center * factor, gpui::Modifiers::none());
-        window_cx.run_until_parked();
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        let center = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not drawn in the editor window")).center();
+        let factor = cx.update(|window, _| window.zoom_factor());
+        cx.simulate_click(center * factor, gpui::Modifiers::none());
+        cx.run_until_parked();
     }
+    click(ENTRY, &mut window_cx);
+    click("zoom-tooltip-workbench.action.zoomOut", &mut window_cx);
     assert_eq!(zoom_levels(&workbench, cx), [0., -2.]);
 
-    // hoverWidget.ts disposes a hover when its window loses the focus: it does not follow into the next window.
+    // hoverWidget.ts hides a hover when its window loses the focus: it does not follow into the next window.
+    let focused = |cx: &mut VisualTestContext| cx.update(|window, cx| (workbench.read(cx).workbench_hover_focus.is_focused(window), workbench.read(cx).status_bar_focus.is_focused(window)));
     assert!(window_cx.debug_bounds("workbench-hover").is_some());
-    workbench.update(cx, |workbench, cx| workbench.window_activated(None, cx));
+    assert_eq!(focused(&mut window_cx), (true, false), "the press on Zoom Out did not reach the editor under the tooltip");
+    cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
+    for cx in [&mut *cx, &mut window_cx] {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        assert!(cx.debug_bounds("workbench-hover").is_none());
+    }
+    assert_eq!(focused(&mut window_cx), (false, true), "back where the click had put it");
+
+    // A window that closes takes its hover along.
+    window_cx.update(|window, _| window.activate_window());
+    window_cx.run_until_parked();
+    click(ENTRY, &mut window_cx);
+    assert!(window_cx.debug_bounds("workbench-hover").is_some());
+    run_in(handle, &workbench, "workbench.action.closeActiveEditor", cx);
+    assert_eq!(cx.windows().len(), 1);
     cx.update(|window, cx| drop(window.draw(cx)));
     assert!(cx.debug_bounds("workbench-hover").is_none(), "the main window has no zoom entry to show a tooltip of");
 }

@@ -363,11 +363,10 @@ impl Workbench {
                     part,
                     window_glass,
                     _activation: cx.observe_window_activation(window, move |_, window, cx| {
-                        if window.is_window_active() {
-                            let _ = activated.update(cx, |workbench, cx| workbench.window_activated(Some(part), cx));
-                        } else {
-                            let _ = activated.update(cx, |workbench, _| workbench.cancel_keybinding_repeat());
-                        }
+                        let _ = activated.update(cx, |workbench, cx| match window.is_window_active() {
+                            true => workbench.window_activated(Some(part), cx),
+                            false => workbench.window_deactivated(window, cx),
+                        });
                     }),
                 })
             });
@@ -426,6 +425,8 @@ impl Workbench {
         self.auxiliary_windows.closing.extend(state.handle);
         if self.auxiliary_windows.active == Some(part) {
             self.auxiliary_windows.active = None;
+            // Only the active window shows a hover.
+            self.hovers.window_closed();
         }
     }
 
@@ -452,8 +453,6 @@ impl Workbench {
             return;
         }
         self.auxiliary_windows.active = part;
-        // hoverWidget.ts disposes a hover as its window loses the focus.
-        self.hide_window_zoom_tooltip(cx);
         let part = part.unwrap_or(MAIN_PART);
         if self.part_of_group(self.editor_group_id()) != Some(part)
             && let Some(group) = self.part_active_group(part)
@@ -463,6 +462,13 @@ impl Workbench {
             self.editors_changed(cx);
         }
         cx.notify();
+    }
+
+    /// A window of this workbench is no longer the active one.
+    pub(super) fn window_deactivated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_keybinding_repeat();
+        // hoverWidget.ts: "Hide when the window loses focus".
+        self.dispose_hover(window, cx);
     }
 
     /// The window that shows `group`: its part's, the active part's for a group in no part; `None` before the
