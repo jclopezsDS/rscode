@@ -452,6 +452,8 @@ impl Workbench {
             return;
         }
         self.auxiliary_windows.active = part;
+        // hoverWidget.ts disposes a hover as its window loses the focus.
+        self.hide_window_zoom_tooltip(cx);
         let part = part.unwrap_or(MAIN_PART);
         if self.part_of_group(self.editor_group_id()) != Some(part)
             && let Some(group) = self.part_active_group(part)
@@ -563,7 +565,7 @@ impl Workbench {
         })
     }
 
-    /// auxiliaryEditorPart.ts `statusbarPart`: the part's editor status items only.
+    /// auxiliaryEditorPart.ts `statusbarPart`: the window's zoom entry and the part's editor status items only.
     fn auxiliary_status_bar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let (foreground, background) = match self.folder {
             Some(_) => (self.color("statusBar.foreground"), self.color("statusBar.background")),
@@ -571,6 +573,8 @@ impl Workbench {
         };
         let window_id = window.window_handle().window_id();
         self.status_entry_bounds.borrow_mut().retain(|(drawn_in, ..)| *drawn_in != window_id);
+        let mut items = Vec::from_iter(self.window_zoom_status_entry(foreground, window, cx));
+        items.extend(self.editor_status_items(foreground, window, cx));
         div()
             .relative()
             .h(px(22.))
@@ -588,7 +592,7 @@ impl Workbench {
                 let radius = px(super::window_corner_radius(window));
                 bar.child(div().absolute().inset_0().border_1().rounded_bl(radius).rounded_br(radius).border_color(border))
             })
-            .child(self.status_bar_side(self.editor_status_items(foreground, window, cx)).h(px(22.)))
+            .child(self.status_bar_side(items).h(px(22.)))
     }
 
     /// The overlays of the active window (quick input, menus, dialogs, hovers): the main window's while it is the

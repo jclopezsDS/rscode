@@ -2568,7 +2568,9 @@ impl Workbench {
         left.extend(self.status_bar_message().and_then(|message| self.status_bar_entry("status.message", &crate::nls::localize_key(Some("vs/workbench/browser/parts/notifications/notificationsStatus#status.message"), "Status Message"), None, false, message, cx)));
         left.extend(self.window_progress_entry(cx.background_executor().now()).and_then(|entry| self.status_bar_extension_entry(&entry, foreground, cx)));
         left.extend(self.terminal_recording_status_entry().and_then(|entry| self.status_bar_extension_entry(&entry, foreground, cx)));
-        let mut right = self.extension_status_items(false, |priority| priority > EDITOR_STATUS_PRIORITY, foreground, cx);
+        let mut right = self.extension_status_items(false, |priority| priority > window_zoom::STATUS_ENTRY_PRIORITY, foreground, cx);
+        right.extend(self.window_zoom_status_entry(foreground, window, cx));
+        right.extend(self.extension_status_items(false, |priority| priority > EDITOR_STATUS_PRIORITY && priority <= window_zoom::STATUS_ENTRY_PRIORITY, foreground, cx));
         right.extend(self.editor_status_items(foreground, window, cx));
         right.extend(self.extension_status_items(false, |priority| priority <= EDITOR_STATUS_PRIORITY, foreground, cx));
         right.extend(self.notifications_status_item(false, foreground, cx).and_then(|item| self.status_bar_entry("status.notifications", &crate::nls::localize_key(Some("vs/workbench/browser/parts/notifications/notificationsStatus#status.notifications"), "Notifications"), None, false, item, cx)));

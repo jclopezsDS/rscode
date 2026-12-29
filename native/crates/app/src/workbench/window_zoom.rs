@@ -4,12 +4,36 @@
 //! windows together. Another workbench follows through its own settings.
 
 use config::configuration::Overrides;
-use gpui::{Context, Pixels, Window, px};
+use gpui::{AnyElement, Context, ElementId, Keystroke, Pixels, Rgba, Size, Window, div, prelude::*, px};
 use serde_json::json;
 
 use super::Workbench;
+use super::hover::{FONT_SIZE, HoverContent, HoverOptions, LINE_HEIGHT, text_width};
 use crate::commands::Outcome;
+use crate::main_thread_status_bar::StatusEntry;
+use crate::nls::{localize_args, localize_key};
 use crate::windows_state::{MAX_ZOOM_LEVEL, MIN_ZOOM_LEVEL, zoom_level_to_factor};
+
+/// window.ts `ZoomStatusEntry`: the entry's id, and its priority on the right, ahead of the editor's entries.
+const STATUS_ENTRY: &str = "status.windowZoom";
+pub(super) const STATUS_ENTRY_PRIORITY: f64 = 102.;
+
+/// window.ts `createZoomEntry`: the items of the tooltip's two action bars. An action is its command, label key, label and
+/// codicon; the level, a disabled action upstream, is `None`.
+const TOOLTIP_ITEMS: [Option<(&str, &str, &str, Option<&str>)>; 5] = [
+    Some(("workbench.action.zoomOut", "vs/workbench/electron-browser/window#zoomOut", "Zoom Out", Some("remove"))),
+    None,
+    Some(("workbench.action.zoomIn", "vs/workbench/electron-browser/window#zoomIn", "Zoom In", Some("plus"))),
+    Some(("workbench.action.zoomReset", "vs/workbench/electron-browser/window#zoomReset", "Reset", None)),
+    Some(("workbench.action.openSettings", "vs/workbench/electron-browser/window#zoomSettings", "Settings", Some("settings-gear"))),
+];
+const TOOLTIP_BARS: [std::ops::Range<usize>; 2] = [0..3, 3..5];
+/// window.css `.zoom-status-right`.
+const TOOLTIP_RIGHT_MARGIN: f32 = 10.;
+/// actionbar.css `.action-label`: 11px text in 3px of padding; hover.css draws a codicon at the tooltip's font size.
+const ACTION_FONT_SIZE: f32 = 11.;
+const ACTION_PADDING: f32 = 3.;
+const ACTION_RADIUS: f32 = 4.;
 
 /// titlebarPart.ts `preventZoom` (titlebarpart.css `.counter-zoom`): zoomed out, the title bar stays as large as the
 /// window's own buttons. A title bar length times this is that length in the window's zoomed pixels.
@@ -21,6 +45,31 @@ pub(super) fn title_bar_counter_zoom(window: &Window) -> f32 {
 pub(super) fn counter_zoomed(window: &Window) -> impl Fn(f32) -> Pixels + Copy + use<> {
     let zoom = title_bar_counter_zoom(window);
     move |length| px(length * zoom)
+}
+
+/// The item of the tooltip a key moves the focus to, none for the tooltip itself: hoverWidget.ts `addFocusTrap` takes Tab
+/// around the tooltip and the first item of each bar, actionbar.ts the arrows, Home and End around inside a bar.
+pub(super) fn next_tooltip_item(focused: Option<usize>, keystroke: &Keystroke) -> Option<Option<usize>> {
+    let modifiers = keystroke.modifiers;
+    if modifiers.control || modifiers.platform || modifiers.alt {
+        return None;
+    }
+    let bar_of = |item: usize| TOOLTIP_BARS.iter().position(|bar| bar.contains(&item)).expect("every item is in a bar");
+    if keystroke.key == "tab" {
+        let stop = focused.map_or(0, |item| bar_of(item) + 1);
+        let next = (stop + if modifiers.shift { 2 } else { 1 }) % 3;
+        return Some(next.checked_sub(1).map(|bar| TOOLTIP_BARS[bar].start));
+    }
+    let item = focused.filter(|_| !modifiers.shift)?;
+    let bar = &TOOLTIP_BARS[bar_of(item)];
+    let last = bar.end - 1;
+    Some(Some(match keystroke.key.as_str() {
+        "left" => if item == bar.start { last } else { item - 1 },
+        "right" => if item == last { bar.start } else { item + 1 },
+        "home" => bar.start,
+        "end" => last,
+        _ => return None,
+    }))
 }
 
 /// window.ts `applyZoom` on one window. macOS's buttons stay in the middle of the title bar (electron-browser
@@ -98,9 +147,109 @@ impl Workbench {
             Some(part) => self.auxiliary_windows.set_zoom_level(Some(part), level),
             None => self.set_main_zoom_level(level),
         }
+        let viewport = window.viewport_size();
         apply_zoom(level, window);
+        self.window_zoomed(window.viewport_size() - viewport, self.own_zoom_level(window).is_some(), window, cx);
         cx.notify();
         Outcome::done()
+    }
+
+    /// window.ts `updateWindowZoomStatusEntry`: while the window's level is not the setting's, a prominent entry that shows
+    /// its tooltip on a click.
+    pub(super) fn window_zoom_status_entry(&self, foreground: Rgba, window: &Window, cx: &mut Context<Self>) -> Option<(bool, AnyElement)> {
+        let level = self.own_zoom_level(window)?;
+        let entry = StatusEntry {
+            entry_id: STATUS_ENTRY.into(),
+            extension_id: None,
+            id: STATUS_ENTRY.into(),
+            name: localize_key(Some("vs/workbench/electron-browser/window#status.windowZoom"), "Window Zoom").into_owned(),
+            text: if level < self.configured_zoom_level() { "$(zoom-out)" } else { "$(zoom-in)" }.into(),
+            tooltip: None,
+            command: None,
+            color: None,
+            background_color: None,
+            kind: Some("prominent"),
+            align_left: false,
+            priority: STATUS_ENTRY_PRIORITY,
+            secondary: 0,
+            show_progress: false,
+        };
+        // Each window draws an entry of its own.
+        let hover = ElementId::from((STATUS_ENTRY, window.window_handle().window_id().as_u64()));
+        let item = self.extension_status_item(&entry, false, foreground, cx);
+        let item = self
+            .status_item_hover(item.cursor_pointer(), entry.kind)
+            .role(gpui::Role::Button)
+            .aria_label(entry.name.clone())
+            .child(self.hover_target(hover.clone(), HoverContent::WindowZoom, HoverOptions::status_bar()))
+            .on_click(cx.listener(move |workbench, _, window, cx| workbench.show_status_tooltip(&hover, window, cx)));
+        self.status_bar_entry(&entry.id, &entry.name, None, true, item, cx)
+    }
+
+    /// The window's level while it is not the setting's.
+    fn own_zoom_level(&self, window: &Window) -> Option<f64> {
+        let level = match self.auxiliary_part_of_window(window) {
+            Some(part) => self.auxiliary_windows.zoom_level(part),
+            None => self.zoom_level,
+        };
+        level.filter(|level| *level != self.configured_zoom_level())
+    }
+
+    /// window.ts `updateZoomLevelLabel`'s tooltip. Its factor is `1.2 ^ level` also where Chromium stops zooming.
+    pub(super) fn zoom_level_title(&self, window: &Window) -> String {
+        let level = self.part_zoom_level(self.auxiliary_part_of_window(window));
+        let percent = (1.2_f64.powf(level) * 100.).round();
+        localize_args("vs/workbench/electron-browser/window#zoomNumber", "Zoom Level: {0} ({1}%)", &[&level.to_string(), &percent.to_string()])
+    }
+
+    /// window.ts `createZoomEntry`'s tooltip (window.css `.zoom-status`) and its size. `focused` is the item with the keyboard
+    /// focus.
+    pub(super) fn window_zoom_tooltip(&self, focused: Option<usize>, window: &Window, cx: &mut Context<Self>) -> (Size<f32>, AnyElement) {
+        let foreground = self.color("editorHoverWidget.foreground");
+        let hover = self.color("toolbar.hoverBackground");
+        let border = self.theme.color("focusBorder");
+        let context = self.key_context(window);
+        let mut width = TOOLTIP_RIGHT_MARGIN;
+        let items = TOOLTIP_ITEMS.iter().enumerate().map(|(index, action)| {
+            let (command, title, label, icon) = match action {
+                Some((command, key, label, icon)) => {
+                    let label = localize_key(Some(key), label);
+                    (Some(*command), self.keybindings.resolver.append_keybinding(&label, command, &context), label.into_owned(), *icon)
+                }
+                None => (None, self.zoom_level_title(window), self.part_zoom_level(self.auxiliary_part_of_window(window)).to_string(), None),
+            };
+            width += 2. * ACTION_PADDING + icon.map_or_else(|| text_width(&label, false, window) * ACTION_FONT_SIZE / FONT_SIZE, |_| FONT_SIZE);
+            let id = command.unwrap_or("level");
+            div()
+                .id(id)
+                .debug_selector(|| format!("zoom-tooltip-{id}"))
+                .role(if command.is_some() { gpui::Role::Button } else { gpui::Role::Label })
+                .aria_label(title.clone())
+                .relative()
+                .when(index == TOOLTIP_BARS[1].start, |item| item.ml(px(TOOLTIP_RIGHT_MARGIN)))
+                .p(px(ACTION_PADDING))
+                .rounded(px(ACTION_RADIUS))
+                .tooltip(self.title_tooltip(title))
+                .map(|item| match icon {
+                    Some(icon) => item.child(self.icon(icon, FONT_SIZE, FONT_SIZE, foreground)),
+                    None => item.child(label),
+                })
+                // hover.css `a:focus`.
+                .when_some(border.filter(|_| focused == Some(index)), |item, border| item.child(div().absolute().inset_0().rounded(px(ACTION_RADIUS)).border_1().border_color(border)))
+                .when(command.is_some(), |item| {
+                    item.cursor_pointer()
+                        .hover(move |item| item.bg(hover))
+                        .on_click(cx.listener(move |workbench, _, window, cx| workbench.run_zoom_tooltip_item(index, window, cx)))
+                })
+        });
+        let row = div().flex().items_center().text_size(px(ACTION_FONT_SIZE)).children(items);
+        (Size { width, height: LINE_HEIGHT + 2. * ACTION_PADDING }, row.into_any_element())
+    }
+
+    pub(super) fn run_zoom_tooltip_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((command, ..)) = TOOLTIP_ITEMS[index] else { return };
+        let arguments = if command == "workbench.action.openSettings" { vec![json!("window.zoom")] } else { Vec::new() };
+        self.execute_command(command, arguments, window, cx);
     }
 
     /// window.ts `handleOnDidChangeZoomLevel`: only a level other than the setting is the window's own.
@@ -113,6 +262,7 @@ impl Workbench {
     fn zoom_all_windows(&mut self, level: f64, cx: &mut Context<Self>) {
         self.set_main_zoom_level(level);
         self.auxiliary_windows.set_zoom_level(None, level);
+        self.hide_window_zoom_tooltip(cx);
         let handles = self.auxiliary_windows.handles();
         cx.defer(move |cx| {
             for handle in handles {
@@ -232,6 +382,174 @@ mod tests {
         assert_eq!(sizes("workbench.action.zoomOut"), [35., 24., 22.]);
         // To the half pixel layout snaps to.
         assert_eq!(sizes("workbench.action.zoomIn"), [50.5, 34.5, 31.5]);
+    }
+
+    const ENTRY: &str = "status-bar-entry-status.windowZoom";
+    const TOOLTIP: &str = "workbench-hover";
+
+    /// Where the last frame drew `selector`, in the window's zoomed pixels.
+    fn drawn(selector: &'static str, cx: &mut VisualTestContext) -> Option<gpui::Bounds<gpui::Pixels>> {
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.debug_bounds(selector)
+    }
+
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        let center = drawn(selector, cx).unwrap_or_else(|| panic!("{selector} is not drawn")).center();
+        let factor = cx.update(|window, _| window.zoom_factor());
+        cx.simulate_click(center * factor, gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    /// window.ts `updateWindowZoomStatusEntry`.
+    #[gpui::test]
+    fn the_status_bar_has_a_zoom_entry_while_the_level_is_not_the_setting(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench_with("entry", r#"{ "window.zoomLevel": 1 }"#, None, cx);
+        // Startup zooms a window to its setting; a test window has to ask for it.
+        run(&workbench, "workbench.action.zoomReset", cx);
+        assert_eq!((zoom(cx, &workbench).0, drawn(ENTRY, cx)), (1., None));
+        for (command, icon) in [("workbench.action.zoomIn", "codicon-zoom-in"), ("workbench.action.zoomOut", "codicon-zoom-out")] {
+            run(&workbench, command, cx);
+            assert!(drawn(ENTRY, cx).is_some(), "{command} shows the entry");
+            assert!(drawn(icon, cx).is_some(), "{command} draws {icon}");
+            run(&workbench, "workbench.action.zoomReset", cx);
+            assert_eq!(drawn(ENTRY, cx), None);
+        }
+    }
+
+    /// The entry's priority is 102: right of an extension's entry above it, left of one between it and the editor's.
+    #[gpui::test]
+    fn the_zoom_entry_takes_its_place_among_the_extensions_entries(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench_with("entry-order", "{}", None, cx);
+        workbench.update(cx, |workbench, _| {
+            for (id, priority) in [("above", 103.), ("below", 101.)] {
+                crate::main_thread_status_bar::set_or_update_entry(&mut workbench.status_entries, crate::main_thread_status_bar::StatusEntry {
+                    entry_id: id.into(),
+                    extension_id: None,
+                    id: id.into(),
+                    name: id.into(),
+                    text: id.into(),
+                    tooltip: None,
+                    command: None,
+                    color: None,
+                    background_color: None,
+                    kind: None,
+                    align_left: false,
+                    priority,
+                    secondary: 0,
+                    show_progress: false,
+                });
+            }
+        });
+        run(&workbench, "workbench.action.zoomIn", cx);
+        let [above, entry, below] = ["status-bar-entry-above", ENTRY, "status-bar-entry-below"].map(|selector| drawn(selector, cx).unwrap_or_else(|| panic!("{selector} is not drawn")));
+        assert!(above.right() <= entry.left() && entry.right() <= below.left(), "got {above:?}, {entry:?}, {below:?}");
+    }
+
+    /// window.ts `createZoomEntry`: a click shows the tooltip (`ShowTooltipCommand`), which stays while its actions zoom
+    /// the window under it, until a click outside it or until the entry goes.
+    #[gpui::test]
+    fn the_zoom_entrys_tooltip_stays_on_its_entry_until_the_level_is_the_settings(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench_with("tooltip", "{}", None, cx);
+        let text = |cx: &mut VisualTestContext| workbench.update_in(cx, |workbench, window, _| workbench.last_hover_text(window));
+        run(&workbench, "workbench.action.zoomIn", cx);
+        click(ENTRY, cx);
+        assert_eq!(text(cx).as_deref(), Some("Zoom Level: 1 (120%)"));
+        for level in [2., 3., 4.] {
+            click("zoom-tooltip-workbench.action.zoomIn", cx);
+            assert_eq!(zoom(cx, &workbench).0, level);
+            let (entry, tooltip) = (drawn(ENTRY, cx).unwrap(), drawn(TOOLTIP, cx).unwrap());
+            assert!(tooltip.left() <= entry.center().x && entry.center().x <= tooltip.right(), "at level {level} the tooltip {tooltip:?} is not above {entry:?}");
+            assert!((entry.top() - tooltip.bottom()).abs() < gpui::px(8.), "at level {level} the tooltip {tooltip:?} left {entry:?}");
+        }
+        click("zoom-tooltip-workbench.action.zoomOut", cx);
+        assert_eq!((zoom(cx, &workbench).0, text(cx).as_deref()), (3., Some("Zoom Level: 3 (173%)")));
+        let empty_editor = cx.update(|window, _| window.viewport_size().center() * window.zoom_factor());
+        cx.simulate_click(empty_editor, gpui::Modifiers::none());
+        assert_eq!(drawn(TOOLTIP, cx), None, "a click outside the tooltip closes it");
+
+        click(ENTRY, cx);
+        click("zoom-tooltip-workbench.action.zoomReset", cx);
+        assert_eq!(zoom(cx, &workbench), (0., 1.));
+        assert_eq!((drawn(ENTRY, cx), drawn(TOOLTIP, cx)), (None, None), "the tooltip goes with its entry");
+    }
+
+    /// window.ts `updateZoomLevelLabel` rounds `1.2 ^ level`, also where Chromium stops zooming.
+    #[gpui::test]
+    fn the_zoom_tooltip_names_the_level_as_vs_code_does(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench_with("tooltip-level", "{}", None, cx);
+        for _ in 0..8 {
+            run(&workbench, "workbench.action.zoomOut", cx);
+        }
+        click(ENTRY, cx);
+        let text = workbench.update_in(cx, |workbench, window, _| workbench.last_hover_text(window));
+        assert_eq!(text.as_deref(), Some("Zoom Level: -8 (23%)"));
+    }
+
+    /// hoverWidget.ts `addFocusTrap` and actionbar.ts: the tooltip takes the focus, Tab goes through the first action of its
+    /// two bars, the arrows move inside a bar, Enter and Space run the action, and Escape closes the tooltip.
+    #[gpui::test]
+    fn the_zoom_tooltips_actions_run_from_the_keyboard(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench_with("tooltip-keys", "{}", None, cx);
+        let focus_border = workbench.read_with(cx, |workbench, _| gpui::Hsla::from(workbench.theme.color("focusBorder").unwrap()));
+        let has_focus_border = |selector: &'static str, cx: &mut VisualTestContext| {
+            let bounds = drawn(selector, cx).unwrap();
+            let scale = cx.update(|window, _| window.scale_factor());
+            let close = |scaled: gpui::ScaledPixels, length: gpui::Pixels| (scaled.0 / scale - f32::from(length)).abs() < 1.;
+            cx.read_rendered_frame(|scene, _| scene.quads.iter().any(|quad| quad.border_color == focus_border && quad.border_widths.top.0 > 0. && close(quad.bounds.origin.x, bounds.origin.x) && close(quad.bounds.size.width, bounds.size.width)))
+        };
+        run(&workbench, "workbench.action.zoomIn", cx);
+        click(ENTRY, cx);
+        assert!(has_focus_border(TOOLTIP, cx));
+        cx.simulate_keystrokes("tab");
+        assert!(has_focus_border("zoom-tooltip-workbench.action.zoomOut", cx));
+        cx.simulate_keystrokes("right");
+        assert!(has_focus_border("zoom-tooltip-level", cx), "right of Zoom Out is the level");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(zoom(cx, &workbench).0, 1., "which runs nothing");
+        cx.simulate_keystrokes("right enter");
+        assert_eq!(zoom(cx, &workbench).0, 2., "right of the level is Zoom In");
+        cx.simulate_keystrokes("right space");
+        assert_eq!(zoom(cx, &workbench).0, 1., "and past it Zoom Out again");
+        cx.simulate_keystrokes("end enter home enter");
+        assert_eq!(zoom(cx, &workbench).0, 1., "End is Zoom In, Home is Zoom Out");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(drawn(TOOLTIP, cx), None);
+
+        click(ENTRY, cx);
+        cx.simulate_keystrokes("tab tab tab enter");
+        assert_eq!(zoom(cx, &workbench).0, 1., "past the second bar the tooltip itself has the focus");
+        cx.simulate_keystrokes("shift-tab enter");
+        assert_eq!((zoom(cx, &workbench).0, drawn(TOOLTIP, cx)), (0., None), "the second bar starts with Reset");
+    }
+
+    /// window.ts `onDidChangeConfiguredWindowZoomLevel` disposes the entry, whose hover gives the focus back.
+    #[gpui::test]
+    fn a_change_of_the_setting_closes_the_zoom_tooltip_and_returns_the_focus(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench_with("tooltip-setting", "{}", None, cx);
+        run(&workbench, "workbench.action.zoomIn", cx);
+        click(ENTRY, cx);
+        let focused = |cx: &mut VisualTestContext| workbench.update_in(cx, |workbench, window, _| (workbench.workbench_hover_focus.is_focused(window), workbench.status_bar_focus.is_focused(window)));
+        assert_eq!(focused(cx), (true, false));
+        workbench.update(cx, |workbench, cx| workbench.apply_configured_zoom(cx));
+        assert_eq!((drawn(ENTRY, cx), drawn(TOOLTIP, cx)), (None, None));
+        assert_eq!(focused(cx), (false, true), "back where the click had put it");
+    }
+
+    /// The tooltip a resting pointer opened stays while the pointer goes on to its actions.
+    #[gpui::test]
+    fn the_pointer_reaches_the_zoom_tooltip_it_opened(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench_with("tooltip-pointer", "{}", None, cx);
+        run(&workbench, "workbench.action.zoomIn", cx);
+        let factor = cx.update(|window, _| window.zoom_factor());
+        let entry = drawn(ENTRY, cx).unwrap().center() * factor;
+        cx.simulate_mouse_move(entry, None, gpui::Modifiers::none());
+        cx.executor().advance_clock(std::time::Duration::from_millis(1600));
+        let action = drawn("zoom-tooltip-workbench.action.zoomIn", cx).expect("shown on hover").center() * factor;
+        cx.simulate_mouse_move(action, None, gpui::Modifiers::none());
+        cx.executor().advance_clock(std::time::Duration::from_millis(400));
+        click("zoom-tooltip-workbench.action.zoomIn", cx);
+        assert_eq!(zoom(cx, &workbench).0, 2.);
     }
 
     /// Each window reads its own workspace's settings.

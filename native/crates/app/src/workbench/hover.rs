@@ -167,6 +167,8 @@ pub enum HoverContent {
     LanguageStatus,
     /// updateTooltip.ts, pointing at the title bar's update entry.
     Update,
+    /// window.ts `ZoomStatusEntry`: the level of the window that shows it and the zoom actions.
+    WindowZoom,
     /// settingsEditorSettingIndicators.ts' policy indicator: the text, then the "View policy settings" action in the
     /// hover's status bar.
     Policy(String),
@@ -293,7 +295,7 @@ struct ShownHover {
     trap_focus: bool,
     /// hoverService.ts `lastFocusedElementBeforeOpen`, recorded for a trapFocus hover.
     return_focus: Option<FocusHandle>,
-    /// The markdown link with the focus, by its order in the hover; none while the container has it.
+    /// The markdown link or zoom item with the focus, by its order in the hover; none while the container has it.
     focused_link: Option<usize>,
     /// The markdown contents' size, measured by the first frame, which draws the hover hidden.
     measured: Rc<Cell<Option<Size<f32>>>>,
@@ -550,6 +552,42 @@ impl Workbench {
         cx.notify();
     }
 
+    /// statusbarItem.ts `ShowTooltipCommand`: the hover of the target `id` with the focus in it, sticky as statusbarPart.ts's
+    /// hover delegate makes a focused one.
+    pub(super) fn show_status_tooltip(&mut self, id: &ElementId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, target)) = self.hovers.painted.borrow().get(id).cloned() else { return };
+        let options = target.options.sticky();
+        self.show_focused_hover(HoverTarget { options, ..target }, true, window, cx);
+    }
+
+    /// After a zoom that changed the window's size in its own pixels by `grown`: the zoom entry's hover keeps its place from
+    /// the bottom right corner, as the entry does (contextview.ts `layout`), and goes with the entry.
+    pub(super) fn window_zoomed(&mut self, grown: Size<Pixels>, has_entry: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shown) = self.hovers.shown.as_mut().filter(|shown| shown.target.content == HoverContent::WindowZoom) else { return };
+        if has_entry {
+            shown.target.bounds.origin += point(grown.width, grown.height);
+        } else {
+            self.hide_hover_on_key_down(window, cx);
+        }
+    }
+
+    /// Hides the zoom entry's hover from outside its window's update; the window gets its focus back after this one.
+    pub(super) fn hide_window_zoom_tooltip(&mut self, cx: &mut Context<Self>) {
+        let Some(shown) = self.hovers.shown.as_ref().filter(|shown| shown.target.content == HoverContent::WindowZoom) else { return };
+        let (hover, return_focus) = (self.workbench_hover_focus.clone(), shown.return_focus.clone());
+        let handles = self.auxiliary_windows.handles();
+        self.dismiss_hover(cx);
+        cx.defer(move |cx| {
+            for handle in handles {
+                let _ = handle.update(cx, |_, window, cx| match &return_focus {
+                    _ if !hover.is_focused(window) => {}
+                    Some(element) => window.focus(element, cx),
+                    None => window.blur(cx),
+                });
+            }
+        });
+    }
+
     /// The content computed after `target`'s hover showed replaces its "Loading..." in place; none hides it.
     pub(super) fn replace_shown_hover(&mut self, target: &gpui::ElementId, content: Option<HoverContent>, window: &Window) {
         if !self.hovers.shown.as_ref().is_some_and(|shown| shown.target.id == *target) {
@@ -658,6 +696,11 @@ impl Workbench {
             return false;
         }
         let Some(shown) = self.hovers.shown.as_mut() else { return false };
+        if shown.target.content == HoverContent::WindowZoom && let Some(next) = super::window_zoom::next_tooltip_item(shown.focused_link, keystroke) {
+            shown.focused_link = next;
+            cx.notify();
+            return true;
+        }
         let modifiers = keystroke.modifiers;
         match keystroke.key.as_str() {
             "escape" => self.hide_hover_on_key_down(window, cx),
@@ -665,6 +708,11 @@ impl Workbench {
                 let links = hover_link_hrefs(shown).len();
                 shown.focused_link = next_tab_stop(shown.focused_link, links, modifiers.shift);
                 cx.notify();
+                return true;
+            }
+            "enter" | "space" if !modifiers.modified() && shown.target.content == HoverContent::WindowZoom => {
+                let Some(item) = shown.focused_link else { return false };
+                self.run_zoom_tooltip_item(item, window, cx);
                 return true;
             }
             "enter" | "space" if !modifiers.modified() => {
@@ -726,6 +774,7 @@ impl Workbench {
             HoverContent::Action { title, command } => self.keybindings.resolver.append_keybinding(&action_title(command, title), command, &self.key_context(window)),
             HoverContent::Composite { title, container } => self.composite_title(title, container, window),
             HoverContent::LanguageStatus => self.language_status_hover_text(),
+            HoverContent::WindowZoom => self.zoom_level_title(window),
             HoverContent::Update => crate::nls::localize_key(Some("vs/workbench/contrib/update/browser/updateTitleBarEntry#updateIndicator.update"), "Update").into_owned(),
             HoverContent::TreeItem { .. } => crate::nls::localize_key(Some("vs/platform/hover/browser/updatableHoverWidget#iconLabel.loading"), "Loading...").into_owned(),
             HoverContent::ScmHistoryItem(index) => self.scm_graph.view_models.get(*index).map(|view_model| self.hover_text(&super::scm_graph_view::history_item_hover(&view_model.history_item), window)).unwrap_or_default(),
@@ -743,6 +792,7 @@ impl Workbench {
         let language_status = match &hover.target.content {
             HoverContent::LanguageStatus => Some(self.language_status_hover(window, cx)),
             HoverContent::Update => Some(self.update_tooltip(window, cx)),
+            HoverContent::WindowZoom => Some(self.window_zoom_tooltip(hover.focused_link, window, cx)),
             _ => None,
         };
         let policy = matches!(hover.target.content, HoverContent::Policy(_)).then(|| {
@@ -794,7 +844,8 @@ impl Workbench {
         let layout = layout_hover(Size { width: f32::from(viewport.width), height: f32::from(viewport.height) }, target, size, &hover.target.options, mouse_x);
         let radius = if layout.pointer.is_some() { POINTER_RADIUS } else { RADIUS };
         let foreground = self.color("editorHoverWidget.foreground");
-        let border = self.color("editorHoverWidget.border");
+        // hover.css `:focus-within` and workbench.css `[tabindex="0"]:focus`: the edge and the pointer of a hover with the focus.
+        let border = self.theme.color("focusBorder").filter(|_| self.workbench_hover_focus.is_focused(window)).unwrap_or_else(|| self.color("editorHoverWidget.border"));
         let high_contrast = self.theme.kind.is_high_contrast();
         let gear = self.app_root.join("node_modules/@vscode/codicons/src/icons/gear.svg");
         // The measuring frame lays the contents out at the window's origin, where nothing narrows them.
@@ -879,7 +930,7 @@ impl Workbench {
                     _ => {}
                 }
             }));
-        let caret = layout.pointer.filter(|_| !measuring).map(|offset| self.hover_pointer(layout.side, layout.origin, size, offset));
+        let caret = layout.pointer.filter(|_| !measuring).map(|offset| self.hover_pointer(layout.side, layout.origin, size, offset, border));
         let widget = div().absolute().inset_0().child(panel).children(caret);
         let element = match hover.fade_in {
             true => widget.with_animation(("hover-fade-in", hover.serial), Animation::new(Duration::from_millis(100)), |widget, delta| widget.opacity(delta)).into_any_element(),
@@ -960,10 +1011,9 @@ impl Workbench {
 
     /// `.workbench-hover-pointer:after`: a 6px square turned 45 degrees, centered on the hover's edge, in the solid
     /// hover background (it sits outside `.monaco-hover`, which frosted glass makes transparent) with its two outer borders.
-    pub(super) fn hover_pointer(&self, side: HoverPosition, origin: Point<f32>, size: Size<f32>, offset: f32) -> impl IntoElement {
+    pub(super) fn hover_pointer(&self, side: HoverPosition, origin: Point<f32>, size: Size<f32>, offset: f32, border: Rgba) -> impl IntoElement {
         let (square, arms) = pointer_shape(side, origin, size, offset);
         let background = self.color("editorHoverWidget.background");
-        let border = self.color("editorHoverWidget.border");
         canvas(
             |_, _, _| (),
             move |_, _, window, _| {

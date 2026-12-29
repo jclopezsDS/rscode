@@ -312,6 +312,35 @@ fn an_editor_window_has_its_own_zoom_level(cx: &mut TestAppContext) {
     assert_eq!(zoom_levels(&restored, cx), [0., 4.]);
 }
 
+/// window.ts `createWindowZoomStatusEntry`: each window's status bar has the entry of its own level, whose tooltip zooms
+/// that window.
+#[gpui::test]
+fn each_windows_status_bar_has_its_own_zoom_entry(cx: &mut TestAppContext) {
+    const ENTRY: &str = "status-bar-entry-status.windowZoom";
+    let (_dir, workbench, cx) = workbench_with("zoom-entry", &["a.txt", "b.txt"], cx);
+    run(&workbench, "workbench.action.moveEditorToNewWindow", cx);
+    let handle = editor_window(&workbench, cx);
+    let mut window_cx = VisualTestContext::from_window(handle, cx);
+    assert_eq!((cx.debug_bounds(ENTRY), window_cx.debug_bounds(ENTRY)), (None, None));
+
+    run_in(handle, &workbench, "workbench.action.zoomOut", cx);
+    assert!(cx.debug_bounds(ENTRY).is_none(), "the main window is at the setting's level");
+    for selector in [ENTRY, "zoom-tooltip-workbench.action.zoomOut"] {
+        let center = window_cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not drawn in the editor window")).center();
+        let factor = window_cx.update(|window, _| window.zoom_factor());
+        window_cx.simulate_click(center * factor, gpui::Modifiers::none());
+        window_cx.run_until_parked();
+    }
+    assert_eq!(zoom_levels(&workbench, cx), [0., -2.]);
+
+    // hoverWidget.ts disposes a hover when its window loses the focus: it does not follow into the next window.
+    assert!(window_cx.debug_bounds("workbench-hover").is_some());
+    workbench.update(cx, |workbench, cx| workbench.window_activated(None, cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(cx.debug_bounds("workbench-hover").is_none(), "the main window has no zoom entry to show a tooltip of");
+}
+
 /// Before window zoom every editor window was stored with the integer 0, which says nothing about its level.
 #[gpui::test]
 fn only_a_level_of_its_own_keeps_a_restored_editor_window_from_the_settings_zoom(cx: &mut TestAppContext) {
