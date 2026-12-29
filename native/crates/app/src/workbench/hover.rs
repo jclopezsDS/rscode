@@ -513,8 +513,8 @@ impl Workbench {
         self.hovers.hiding = Some(cx.spawn(async move |workbench, cx| {
             cx.background_executor().timer(MOUSE_OUT_DELAY).await;
             let _ = workbench.update(cx, |workbench, cx| {
-                if !workbench.hovers.locked && workbench.hovers.shown.as_ref().is_some_and(|shown| shown.serial == serial) {
-                    workbench.hovers.shown = None;
+                if !workbench.hovers.locked && let Some(shown) = workbench.hovers.shown.take_if(|shown| shown.serial == serial) {
+                    workbench.return_hover_focus(shown.return_focus, cx);
                     cx.notify();
                 }
             });
@@ -576,12 +576,19 @@ impl Workbench {
         }
     }
 
-    /// Hides the zoom entry's hover from outside its window's update; the window gets its focus back after this one.
+    /// Hides the zoom entry's hover from outside its window's update.
     pub(super) fn hide_window_zoom_tooltip(&mut self, cx: &mut Context<Self>) {
         let Some(shown) = self.hovers.shown.as_ref().filter(|shown| shown.target.content == HoverContent::WindowZoom) else { return };
-        let (hover, return_focus) = (self.workbench_hover_focus.clone(), shown.return_focus.clone());
-        let handles = self.auxiliary_windows.handles();
+        let return_focus = shown.return_focus.clone();
         self.dismiss_hover(cx);
+        self.return_hover_focus(return_focus, cx);
+    }
+
+    /// `dispose_hover`'s focus from outside its window's update: the window whose hover closed with the focus gets it back
+    /// after this one.
+    fn return_hover_focus(&self, return_focus: Option<FocusHandle>, cx: &mut Context<Self>) {
+        let hover = self.workbench_hover_focus.clone();
+        let handles = self.auxiliary_windows.handles();
         cx.defer(move |cx| {
             for handle in handles {
                 let _ = handle.update(cx, |_, window, cx| match &return_focus {
@@ -762,7 +769,8 @@ impl Workbench {
         }
         self.hovers.locked = alt;
         if !alt && !self.hovers.mouse_in_hover && self.hovers.target.is_none() {
-            self.hovers.shown = None;
+            let shown = self.hovers.shown.take();
+            self.return_hover_focus(shown.and_then(|shown| shown.return_focus), cx);
             self.hovers.last_hide = Some(cx.background_executor().now());
             cx.notify();
         }
@@ -1016,7 +1024,7 @@ impl Workbench {
     /// string does not trust never get here: parsing drops them to text.
     pub(super) fn open_hover_link(&mut self, href: &str, window: &mut Window, cx: &mut Context<Self>) {
         let terminal_link = self.hovers.shown.as_ref().is_some_and(|shown| matches!(&shown.target.id, ElementId::NamedInteger(name, _) if name == super::terminal_links::TERMINAL_LINK_HOVER));
-        self.dismiss_hover(cx);
+        self.dispose_hover(window, cx);
         // terminalLinkManager.ts `_showHover`'s `linkHandler`: a terminal link's hover activates that link, not the href.
         // The hover is trusted, so its href (terminal output) must never reach the opener.
         if terminal_link {

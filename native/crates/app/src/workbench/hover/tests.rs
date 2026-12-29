@@ -399,6 +399,38 @@ fn a_hover_goes_when_its_window_loses_the_focus(cx: &mut TestAppContext) {
     }
 }
 
+/// hoverService.ts `_createHover`'s `onDispose`: a hover the keyboard opened gives the focus back however it closes.
+#[gpui::test]
+fn a_focused_hover_that_closes_gives_the_focus_back(cx: &mut TestAppContext) {
+    let (workbench, cx) = open_workbench("hover-focus-back", cx);
+    type Close = fn(&gpui::Entity<Workbench>, &mut gpui::VisualTestContext);
+    let pointer_leaves: Close = |workbench, cx| {
+        workbench.update(cx, |workbench, cx| workbench.leave_hover_target(cx));
+        wait(cx, 300);
+    };
+    let alt_is_released: Close = |workbench, cx| {
+        cx.simulate_modifiers_change(Modifiers::alt());
+        workbench.update(cx, |workbench, cx| workbench.leave_hover_target(cx));
+        wait(cx, 300);
+        assert!(shown(workbench, cx).is_some(), "Alt locks it");
+        cx.simulate_modifiers_change(Modifiers::none());
+    };
+    let link_opens: Close = |workbench, cx| workbench.update_in(cx, |workbench, window, cx| workbench.open_hover_link("https://example.com", window, cx));
+    let keeps_the_focus = [("the pointer leaves", pointer_leaves), ("Alt is released", alt_is_released), ("a link opens", link_opens)].into_iter().filter(|(_, close)| {
+        workbench.update_in(cx, |workbench, window, cx| {
+            window.focus(&workbench.status_bar_focus, cx);
+            let bounds = Bounds { origin: point(px(100.), px(100.)), size: size(px(50.), px(20.)) };
+            let target = super::HoverTarget { id: "focused".into(), content: super::HoverContent::Text("Focused".into()), options: HoverOptions::instant(), bounds, mouse_x: None };
+            workbench.show_focused_hover(target, true, window, cx);
+            assert!(workbench.workbench_hover_focus.is_focused(window));
+        });
+        close(&workbench, cx);
+        assert_eq!(shown(&workbench, cx), None);
+        !workbench.update_in(cx, |workbench, window, _| workbench.status_bar_focus.is_focused(window))
+    });
+    assert_eq!(keeps_the_focus.map(|(closing, _)| closing).collect::<Vec<_>>(), [""; 0]);
+}
+
 /// Chromium's fake mouse move: a target uncovered by a closing context menu gets its hover with the pointer still.
 #[gpui::test]
 fn a_target_under_a_closing_context_menu_gets_its_hover(cx: &mut TestAppContext) {
