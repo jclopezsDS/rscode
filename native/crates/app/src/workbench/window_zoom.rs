@@ -672,6 +672,7 @@ mod tests {
         let no_user_keybindings = std::env::temp_dir().join(format!("rscode-window-zoom-shortcuts-{}/User/keybindings.json", std::process::id()));
         // An earlier process with this id may have left its folder.
         let _ = std::fs::remove_file(&no_user_keybindings);
+        assert!(!no_user_keybindings.exists());
         workbench.update(cx, |workbench, _| workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), no_user_keybindings));
         cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-="));
         assert_eq!(zoom(cx, &workbench).0, 1.);

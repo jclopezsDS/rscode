@@ -403,32 +403,37 @@ fn a_hover_goes_when_its_window_loses_the_focus(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_focused_hover_that_closes_gives_the_focus_back(cx: &mut TestAppContext) {
     let (workbench, cx) = open_workbench("hover-focus-back", cx);
-    type Close = fn(&gpui::Entity<Workbench>, &mut gpui::VisualTestContext);
-    let pointer_leaves: Close = |workbench, cx| {
-        workbench.update(cx, |workbench, cx| workbench.leave_hover_target(cx));
-        wait(cx, 300);
-    };
-    let alt_is_released: Close = |workbench, cx| {
-        cx.simulate_modifiers_change(Modifiers::alt());
-        workbench.update(cx, |workbench, cx| workbench.leave_hover_target(cx));
-        wait(cx, 300);
-        assert!(shown(workbench, cx).is_some(), "Alt locks it");
-        cx.simulate_modifiers_change(Modifiers::none());
-    };
-    let link_opens: Close = |workbench, cx| workbench.update_in(cx, |workbench, window, cx| workbench.open_hover_link("https://example.com", window, cx));
-    let keeps_the_focus = [("the pointer leaves", pointer_leaves), ("Alt is released", alt_is_released), ("a link opens", link_opens)].into_iter().filter(|(_, close)| {
-        workbench.update_in(cx, |workbench, window, cx| {
-            window.focus(&workbench.status_bar_focus, cx);
-            let bounds = Bounds { origin: point(px(100.), px(100.)), size: size(px(50.), px(20.)) };
-            let target = super::HoverTarget { id: "focused".into(), content: super::HoverContent::Text("Focused".into()), options: HoverOptions::instant(), bounds, mouse_x: None };
-            workbench.show_focused_hover(target, true, window, cx);
-            assert!(workbench.workbench_hover_focus.is_focused(window));
+    let entry = workbench.read_with(cx, |workbench, _| workbench.status_entry_bounds.borrow()[0].2);
+    let outside = point(cx.update(|window, _| window.viewport_size().width) / 2., px(300.));
+    let mut keeps_the_focus = Vec::new();
+    for closing in ["the pointer leaves", "Alt is released", "a link opens"] {
+        workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.status_bar_focus, cx));
+        cx.simulate_keystrokes("home");
+        workbench.update_in(cx, |workbench, window, cx| match closing {
+            "a link opens" => {
+                let content = super::HoverContent::Markdown(serde_json::json!({ "value": "[docs](https://example.com)" }));
+                workbench.show_focused_hover(super::HoverTarget { id: "link".into(), content, options: HoverOptions::element(), bounds: entry, mouse_x: None }, true, window, cx);
+            }
+            _ => drop(workbench.execute_command("workbench.action.showHover", Vec::new(), window, cx)),
         });
-        close(&workbench, cx);
-        assert_eq!(shown(&workbench, cx), None);
-        !workbench.update_in(cx, |workbench, window, _| workbench.status_bar_focus.is_focused(window))
-    });
-    assert_eq!(keeps_the_focus.map(|(closing, _)| closing).collect::<Vec<_>>(), [""; 0]);
+        assert!(workbench.update_in(cx, |workbench, window, _| workbench.workbench_hover_focus.is_focused(window)), "{closing}");
+        if closing == "a link opens" {
+            cx.simulate_keystrokes("tab enter");
+        } else {
+            let alt = closing == "Alt is released";
+            cx.simulate_mouse_move(entry.center(), None, Modifiers::none());
+            cx.simulate_modifiers_change(Modifiers { alt, ..Modifiers::none() });
+            cx.simulate_mouse_move(outside, None, Modifiers { alt, ..Modifiers::none() });
+            wait(cx, 300);
+            assert_eq!(shown(&workbench, cx).is_some(), alt, "Alt locks it");
+            cx.simulate_modifiers_change(Modifiers::none());
+        }
+        assert_eq!(shown(&workbench, cx), None, "{closing}");
+        if !workbench.update_in(cx, |workbench, window, _| workbench.status_bar_focus.is_focused(window)) {
+            keeps_the_focus.push(closing);
+        }
+    }
+    assert_eq!(keeps_the_focus, [""; 0]);
 }
 
 /// Chromium's fake mouse move: a target uncovered by a closing context menu gets its hover with the pointer still.
